@@ -267,7 +267,7 @@
                     <td>₩{{ "{:,.0f}".format(item['평단가']) }}</td>
                     <td>
                         ₩{{ "{:,.0f}".format(item['현재가']) }}
-                        {% if item['티커'] != 'CASH' %}
+                        {% if item['티커'] != 'CASH' and (item['high52'] > 0 or item['low52'] > 0) %}
                         <div style="font-size: 0.72em; color: #999; margin-top: 2px;">
                             <span title="52주 최고">H: {{ "{:,.0f}".format(item['high52']) }}</span> / <span title="52주 최저">L: {{ "{:,.0f}".format(item['low52']) }}</span>
                         </div>

@@ -125,6 +125,8 @@ def _fetch_fx_120d_ma(sym):
 
 # ── 환율 크롤링 ──────────────────────────────────────────────
 def get_exchange_rates():
+    """야후 파이낸스 API를 이용해 USD·JPY·CNY 환율을 가져옵니다.
+    JPY/CNY는 USD 기준 재정환율로 계산하여 세 통화 모두 동일한 기준(전일 종가 대비)을 사용합니다."""
     now = datetime.now()
     config = get_telegram_config()
     try:
@@ -152,47 +154,69 @@ def get_exchange_rates():
         'JPY': {'name': '일본 JPY (100엔)', 'value': '0.00', 'change': '0.00', 'status': 'same'},
         'CNY': {'name': '중국 CNY',        'value': '0.00', 'change': '0.00', 'status': 'same'},
     }
-    # 재시도 로직
-    for attempt in range(API_MAX_RETRIES + 1):
-        try:
-            headers = {'Referer': 'https://finance.naver.com/'}
-            res = http_session.get('https://finance.naver.com/marketindex/', headers=headers, timeout=API_TIMEOUT)
-            if res.status_code == 200:
-                soup = BeautifulSoup(res.text, 'html.parser')
-                items = soup.select('#exchangeList > li')
-                if not items:
-                    print(f"⚠️ [환율] DOM 파싱 실패 (#exchangeList > li 없음). 응답 길이: {len(res.text)}")
-                for item in items:
-                    title_el = item.select_one('.h_lst')
-                    title    = title_el.text if title_el else ''
-                    sym = ('USD' if '미국' in title else
-                           'JPY' if '일본' in title else
-                           'CNY' if '중국' in title else None)
-                    if not sym:
-                        continue
-                    val_el = item.select_one('.value')
-                    chg_el = item.select_one('.change')
-                    hi_el  = item.select_one('.head_info')
-                    status = ('up'   if hi_el and '상승' in hi_el.text else
-                              'down' if hi_el and '하락' in hi_el.text else 'same')
-                    rates[sym] = {
-                        'name':   '일본 JPY (100엔)' if sym == 'JPY' else title.strip(),
-                        'value':  val_el.text if val_el else '0.00',
-                        'change': chg_el.text if chg_el else '0.00',
-                        'status': status,
-                        'ma120':  fx_ma_cache['data'].get(sym, 0.0)
-                    }
-                price_cache['EXCHANGE_RATES'] = {'data': rates, 'time': now}
-                return rates
-            else:
-                print(f'⚠️ [환율] HTTP {res.status_code} (시도 {attempt+1}/{API_MAX_RETRIES+1})')
-        except Exception as e:
-            print(f'⚠️ [환율] {e} (시도 {attempt+1}/{API_MAX_RETRIES+1})')
-        if attempt < API_MAX_RETRIES:
-            print(f'⏳ [환율] {API_RETRY_DELAY}초 후 재시도...')
-            time.sleep(API_RETRY_DELAY)
-    # 모든 재시도 실패 시 마지막 rates 반환
-    print('❌ [환율] 모든 재시도 실패')
+
+    def _fetch_current(ticker):
+        """야후 파이낸스 v8 API에서 현재 환율과 전일 종가를 가져옵니다."""
+        for attempt in range(API_MAX_RETRIES + 1):
+            try:
+                url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=2d&interval=1d"
+                res = http_session.get(url, timeout=API_TIMEOUT)
+                if res.status_code == 200:
+                    data = res.json()
+                    result = data.get('chart', {}).get('result', [])
+                    if result:
+                        meta = result[0].get('meta', {})
+                        cur  = float(meta.get('regularMarketPrice',  0) or 0)
+                        prev = float(meta.get('chartPreviousClose', 0) or 0)
+                        if cur > 0:
+                            return cur, prev
+                else:
+                    print(f'⚠️ [환율 Yahoo {ticker}] HTTP {res.status_code}')
+            except Exception as e:
+                print(f'⚠️ [환율 Yahoo {ticker}] {e}')
+            if attempt < API_MAX_RETRIES:
+                time.sleep(API_RETRY_DELAY)
+        return 0.0, 0.0
+
+    def _make_rate(cur, prev, name):
+        chg = round(cur - prev, 2) if prev > 0 else 0.0
+        return {
+            'name':   name,
+            'value':  f"{cur:,.2f}",
+            'change': f"{abs(chg):.2f}",
+            'status': 'up' if chg > 0 else 'down' if chg < 0 else 'same',
+        }
+
+    # USD: USDKRW=X → 원/달러 직접 조회
+    usd_cur, usd_prev = _fetch_current('USDKRW=X')
+    # JPY=X: 달러당 엔화 (e.g. 148.5 JPY/USD)
+    jpy_cur, jpy_prev = _fetch_current('JPY=X')
+    # CNY=X: 달러당 위안화 (e.g. 7.25 CNY/USD)
+    cny_cur, cny_prev = _fetch_current('CNY=X')
+
+    if usd_cur > 0:
+        rates['USD'] = _make_rate(usd_cur, usd_prev, '미국 USD')
+
+    # 재정환율: 원/100엔 = (원/달러) / (엔/달러) × 100
+    if usd_cur > 0 and jpy_cur > 0:
+        cur_100jpy  = (usd_cur / jpy_cur) * 100
+        prev_100jpy = (usd_prev / jpy_prev) * 100 if usd_prev > 0 and jpy_prev > 0 else 0.0
+        rates['JPY'] = _make_rate(cur_100jpy, prev_100jpy, '일본 JPY (100엔)')
+
+    # 재정환율: 원/위안 = (원/달러) / (위안/달러)
+    if usd_cur > 0 and cny_cur > 0:
+        cur_cny  = usd_cur / cny_cur
+        prev_cny = usd_prev / cny_prev if usd_prev > 0 and cny_prev > 0 else 0.0
+        rates['CNY'] = _make_rate(cur_cny, prev_cny, '중국 CNY')
+
+    for sym in rates:
+        rates[sym]['ma120'] = fx_ma_cache['data'].get(sym, 0.0)
+
+    if usd_cur > 0:
+        price_cache['EXCHANGE_RATES'] = {'data': rates, 'time': now}
+    else:
+        print('❌ [환율] 야후 파이낸스 USD 조회 실패')
+
     return rates
 
 
@@ -296,7 +320,10 @@ def get_current_price(ticker):
                         if now - last_52w_update > timedelta(hours=12):
                             high52, low52 = _fetch_52week(ticker_code)
                             ma120 = _fetch_120d_ma(ticker_code)
-                            last_52w_update = now
+                            if high52 > 0 and low52 > 0:
+                                last_52w_update = now             # 성공 → 12시간 캐시 유지
+                            else:
+                                last_52w_update = now - timedelta(hours=11)  # 실패 → 1시간 후 재시도
                         else:
                             high52 = old_data.get('high52', 0)
                             low52  = old_data.get('low52',  0)
