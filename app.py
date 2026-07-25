@@ -26,7 +26,12 @@ LEDGER_FILES = {
     'IRP':    'IRP_ledger.tsv',
     '연금저축': 'Pension_Savings_Ledger.tsv',
 }
-SETTINGS_FILE = 'portfolio_settings.tsv'
+SETTINGS_FILE = 'portfolio_settings.tsv'   # 레거시: 최초 마이그레이션 소스
+SETTINGS_FILES = {
+    'ISA':    'ISA_settings.tsv',
+    'IRP':    'IRP_settings.tsv',
+    '연금저축': 'Pension_settings.tsv',
+}
 TELEGRAM_FILE = 'telegram_config.tsv'
 ALERT_FILE    = 'alert_settings.tsv'
 HISTORY_FILE  = 'portfolio_history.tsv'
@@ -421,11 +426,22 @@ def delete_last_ledger_row(account):
 
 
 # ── 포트폴리오 설정 ──────────────────────────────────────────
-def read_settings_rows():
-    """설정 TSV를 읽어 (파일 내 행 인덱스, 행 리스트) 형태로 반환합니다."""
-    if not os.path.exists(SETTINGS_FILE):
+def _migrate_global_settings(account):
+    """글로벌 설정이 존재하고 계좌별 설정 파일이 없으면 최초 1회 복사합니다."""
+    import shutil
+    path = SETTINGS_FILES.get(account)
+    if path and not os.path.exists(path) and os.path.exists(SETTINGS_FILE):
+        shutil.copy2(SETTINGS_FILE, path)
+        print(f'✅ [{account}] 글로벌 설정 마이그레이션: {SETTINGS_FILE} → {path}')
+
+
+def read_settings_rows(account):
+    """계좌별 설정 TSV를 읽어 (파일 내 행 인덱스, 행 리스트) 형태로 반환합니다."""
+    _migrate_global_settings(account)
+    path = SETTINGS_FILES.get(account, '')
+    if not path or not os.path.exists(path):
         return []
-    with open(SETTINGS_FILE, encoding='utf-8-sig') as f:
+    with open(path, encoding='utf-8-sig') as f:
         rows = list(csv.reader(f, delimiter='\t'))
 
     parsed = []
@@ -440,10 +456,10 @@ def read_settings_rows():
     return sorted(parsed, key=lambda x: (0 if x[1][4] == 'Y' else 1, x[1][0]))
 
 
-def get_portfolio_settings():
-    """설정을 {ticker: {name, class, weight, is_active, currency}} dict 로 반환합니다."""
+def get_portfolio_settings(account):
+    """계좌별 설정을 {ticker: {name, class, weight, is_active, currency}} dict 로 반환합니다."""
     settings = {}
-    for _, row in read_settings_rows():
+    for _, row in read_settings_rows(account):
         ticker = str(row[0]).strip().upper()
         if not ticker:
             continue
@@ -451,10 +467,8 @@ def get_portfolio_settings():
             weight = float(str(row[3]).strip().replace('%', ''))
         except ValueError:
             weight = 0.0
-
         is_active = (str(row[4]).strip() == 'Y') if len(row) > 4 else True
         currency  = str(row[5]).strip() if len(row) > 5 else 'KRW'
-
         settings[ticker] = {
             'name':      str(row[1]).strip(),
             'class':     str(row[2]).strip(),
@@ -465,23 +479,26 @@ def get_portfolio_settings():
     return settings
 
 
-def save_setting_append(ticker, name, cls, weight):
-    write_header = not os.path.exists(SETTINGS_FILE)
-    with open(SETTINGS_FILE, 'a', encoding='utf-8', newline='') as f:
-        w = csv.writer(f, delimiter='\t')
-        if write_header:
-            w.writerow(['티커', '종목명', '자산군', '목표비중', '활성화'])
-        w.writerow([ticker, name, cls, weight, 'Y'])
+def get_all_ticker_info():
+    """모든 계좌 설정의 종목 정보를 통합합니다 (드롭다운·이름 조회용)."""
+    result = {}
+    for acc in ACCOUNTS:
+        for ticker, info in get_portfolio_settings(acc).items():
+            if ticker not in result:
+                result[ticker] = info
+    return result
 
-def delete_setting_row(row_idx):
-    """설정 파일에서 row_idx 행을 삭제합니다."""
-    if not os.path.exists(SETTINGS_FILE):
+
+def delete_setting_row(account, row_idx):
+    """계좌별 설정 파일에서 row_idx 행을 삭제합니다."""
+    path = SETTINGS_FILES.get(account, '')
+    if not path or not os.path.exists(path):
         return
-    with open(SETTINGS_FILE, encoding='utf-8-sig') as f:
+    with open(path, encoding='utf-8-sig') as f:
         rows = list(csv.reader(f, delimiter='\t'))
     if 0 < row_idx < len(rows):
         del rows[row_idx]
-        with open(SETTINGS_FILE, 'w', encoding='utf-8', newline='') as f:
+        with open(path, 'w', encoding='utf-8', newline='') as f:
             csv.writer(f, delimiter='\t').writerows(rows)
 
 
@@ -987,122 +1004,153 @@ def build_equity_df(account):
     return df
 
 
-def get_portfolio_status(extra_tickers=None):
-    settings_data = get_portfolio_settings()
+def _calc_holdings(df_acc, ticker):
+    """이동평균법으로 특정 티커의 보유수량·총원가를 계산합니다."""
+    qty, cost = 0.0, 0.0
+    if df_acc.empty:
+        return qty, cost
+    ticker_df = df_acc[df_acc['ticker'] == ticker].sort_values('timestamp', na_position='first')
+    for _, tx in ticker_df.iterrows():
+        tx_qty   = float(str(tx['quantity']).replace(',', ''))
+        tx_price = float(str(tx['price']).replace(',', ''))
+        if tx['type'] == 'BUY':
+            cost += tx_qty * tx_price
+            qty  += tx_qty
+        elif tx['type'] == 'SELL' and qty > 0:
+            cost -= tx_qty * (cost / qty)
+            qty  -= tx_qty
+            if qty < 0.001:
+                qty, cost = 0.0, 0.0
+    return qty, cost
 
-    # 전체 거래 DataFrame
-    dfs   = [build_equity_df(acc) for acc in ACCOUNTS]
-    dfs   = [d for d in dfs if not d.empty]
+
+def _build_status_rows(df_acc, settings_data, all_ticker_info, cash_balance,
+                       target_map, show_zero_holding=False):
+    """포트폴리오 현황 행 리스트를 빌드합니다.
+
+    target_map  : {ticker: 목표비중(%)} — 계좌별 또는 통합 가중 평균 목표
+    show_zero_holding : True → 잔고 0이어도 목표비중 > 0이면 표시 (통합용)
+    """
+    held_tickers   = set(df_acc['ticker'].unique()) if not df_acc.empty else set()
+    target_tickers = {t for t, w in target_map.items() if w > 0}
+    all_tickers    = held_tickers | target_tickers
+
+    grouped = []
+    for ticker in all_tickers:
+        if not ticker or ticker in ('-', 'NAN', 'nan', 'CASH'):
+            continue
+        target_w = target_map.get(ticker, 0)
+
+        qty, cost = _calc_holdings(df_acc, ticker)
+
+        if qty < 0.001:
+            if show_zero_holding and target_w > 0:
+                pass   # 통합: 살 종목 안내용으로 표시
+            else:
+                continue
+
+        avg_price = cost / qty if qty > 0 else 0
+        cur_price = get_current_price(ticker) or avg_price
+        buy_amt   = round(qty * avg_price)
+        eval_amt  = round(qty * cur_price)
+
+        name = (settings_data.get(ticker, {}).get('name')
+                or all_ticker_info.get(ticker, {}).get('name', ticker))
+
+        grouped.append({
+            '티커':        ticker,
+            '종목명':      name,
+            '목표비중(%)': target_w,
+            '보유수량':    round(qty, 2),
+            '평단가':      round(avg_price),
+            '현재가':      cur_price,
+            'high52':      price_cache.get(ticker, {}).get('high52', 0),
+            'low52':       price_cache.get(ticker, {}).get('low52', 0),
+            'ma120':       price_cache.get(ticker, {}).get('ma120', 0),
+            '매수금액':    buy_amt,
+            '평가금액':    eval_amt,
+            '손익금액':    eval_amt - buy_amt,
+            '손익률(%)':   round(((cur_price / avg_price) - 1) * 100, 2) if avg_price > 0 else 0,
+        })
+
+    cash_target = target_map.get('CASH', 0)
+    grouped.append({
+        '티커': 'CASH', '종목명': '현금(예수금)', '목표비중(%)': cash_target,
+        '보유수량': round(cash_balance), '평단가': 1, '현재가': 1,
+        'high52': 0, 'low52': 0, 'ma120': 0,
+        '매수금액': round(cash_balance), '평가금액': round(cash_balance),
+        '손익률(%)': 0.0, '손익금액': 0,
+    })
+
+    df_res    = pd.DataFrame(grouped)
+    total_val = df_res['평가금액'].sum()
+    df_res['현재비중(%)']  = round(df_res['평가금액'] / total_val * 100, 2) if total_val > 0 else 0
+    df_res['비중오차(%p)'] = round(df_res['현재비중(%)'] - df_res['목표비중(%)'], 2)
+    return df_res.to_dict('records')
+
+
+def get_portfolio_status(extra_tickers=None):
+    # 1. 계좌별 설정 로드
+    acc_settings   = {acc: get_portfolio_settings(acc) for acc in ACCOUNTS}
+    all_ticker_info = get_all_ticker_info()   # 종목명·통화 등 공통 참조
+
+    # 2. 전체 거래 DataFrame
+    dfs    = [build_equity_df(acc) for acc in ACCOUNTS]
+    dfs    = [d for d in dfs if not d.empty]
     df_all = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
 
-    # 1. 필요한 모든 고유 티커 추출
-    held_tickers = set(df_all['ticker'].unique()) if not df_all.empty else set()
-    target_tickers = {t for t, v in settings_data.items() if v['weight'] > 0 and v.get('is_active', True)}
-    all_unique_tickers = {t for t in (held_tickers | target_tickers) if t and t not in ('-', 'NAN', 'nan', 'CASH')}
+    # 3. 시세 조회 대상 티커
+    held_tickers   = set(df_all['ticker'].unique()) if not df_all.empty else set()
+    target_tickers = {t for acc in ACCOUNTS
+                      for t, v in acc_settings[acc].items()
+                      if v['weight'] > 0 and v.get('is_active', True)}
+    all_unique = {t for t in (held_tickers | target_tickers)
+                  if t and t not in ('-', 'NAN', 'nan', 'CASH')}
     if extra_tickers:
-        all_unique_tickers |= {t for t in extra_tickers if t and t not in ('-', 'CASH')}
+        all_unique |= {t for t in extra_tickers if t and t not in ('-', 'CASH')}
 
-    # 2. 병렬로 현재가 가져오기 (성능 개선 핵심)
+    # 4. 병렬 시세 조회
     with ThreadPoolExecutor(max_workers=10) as executor:
-        # list()로 감싸서 모든 스레드가 완료될 때까지 기다립니다 (Lazy map 방지)
-        list(executor.map(get_current_price, all_unique_tickers))
+        list(executor.map(get_current_price, all_unique))
 
-    # 계좌별 현금 잔고
+    # 5. 계좌별 현금 잔고
     cash_by_acc = {acc: get_cash_balance(acc) for acc in ACCOUNTS}
     cash_by_acc['통합'] = sum(cash_by_acc.values())
 
     result = {}
-    for acc in ['통합'] + ACCOUNTS:
-        cash_balance = cash_by_acc[acc]
-        
-        df_acc = pd.DataFrame()
-        if not df_all.empty:
-            df_acc = df_all.copy() if acc == '통합' else df_all[df_all['account'] == acc]
 
-        grouped = []
-        acc_held_tickers = set(df_acc['ticker'].unique()) if not df_acc.empty else set()
-        # 해당 계좌에서 관리해야 할 대상 티커 (보유 중이거나 목표 비중이 있는 경우)
-        acc_target_tickers = target_tickers if acc == '통합' else target_tickers
-        acc_all_tickers = acc_held_tickers | acc_target_tickers
+    # 6. 계좌별 현황 계산 (각 계좌 설정 기반)
+    for acc in ACCOUNTS:
+        s = acc_settings[acc]
+        target_map = {t: v['weight'] for t, v in s.items()}
+        df_acc = df_all[df_all['account'] == acc] if not df_all.empty else pd.DataFrame()
+        result[acc] = _build_status_rows(
+            df_acc, s, all_ticker_info, cash_by_acc[acc],
+            target_map, show_zero_holding=False
+        )
 
-        for ticker in acc_all_tickers:
-            if not ticker or ticker in ('-', 'NAN', 'nan'):
-                continue
-            target_w = settings_data.get(ticker, {}).get('weight', 0)
+    # 7. 통합 목표비중 = 계좌별 평가액 가중 평균
+    acc_totals = {acc: sum(i['평가금액'] for i in result[acc]) for acc in ACCOUNTS}
+    total_val  = sum(acc_totals.values())
 
-            # 해당 티커의 거래 내역 추출 및 시간순 정렬
-            current_quantity = 0.0
-            current_cost_basis = 0.0
-            
-            if not df_acc.empty:
-                ticker_df = df_acc[df_acc['ticker'] == ticker].sort_values('timestamp', na_position='first')
-                
-                # 이동평균법에 따른 평단가 계산
-                for _, tx in ticker_df.iterrows():
-                    tx_qty = float(str(tx['quantity']).replace(',', ''))
-                    tx_price = float(str(tx['price']).replace(',', ''))
-                    
-                    if tx['type'] == 'BUY':
-                        current_cost_basis += (tx_qty * tx_price)
-                        current_quantity += tx_qty
-                    elif tx['type'] == 'SELL':
-                        if current_quantity > 0:
-                            # 매도 시점의 유닛당 원가 계산
-                            unit_cost = current_cost_basis / current_quantity
-                            current_cost_basis -= (tx_qty * unit_cost)
-                            current_quantity -= tx_qty
-                        
-                        # 수량이 0 이하가 되면 원가 기반 초기화 (완전 매도 처리)
-                        if current_quantity < 0.001: # 부동소수점 오차 방지
-                            current_quantity = 0.0
-                            current_cost_basis = 0.0
-            
-            # 필터링 로직: 
-            # 1. 잔고가 있고 목표 비중이 있으면 표시
-            # 2. 통합 탭에서는 잔고가 0이라도 목표 비중이 있으면 표시 (살 종목 확인용)
-            # 3. 개별 계좌 탭에서는 잔고가 0이면 무조건 숨김 (불필요한 노출 방지)
-            if current_quantity < 0.001:
-                if acc == '통합':
-                    if target_w <= 0: continue
-                else:
-                    continue
+    combined_target_map = {}
+    if total_val > 0:
+        all_target_tickers = set()
+        for acc in ACCOUNTS:
+            all_target_tickers.update(acc_settings[acc].keys())
+        for ticker in all_target_tickers:
+            weighted = sum(
+                acc_totals[acc] * acc_settings[acc].get(ticker, {}).get('weight', 0) / 100
+                for acc in ACCOUNTS
+            )
+            combined_target_map[ticker] = round(weighted / total_val * 100, 2)
 
-            avg_price = current_cost_basis / current_quantity if current_quantity > 0 else 0
-            cur_price = get_current_price(ticker) or avg_price
-
-            buy_amt = round(current_quantity * avg_price)
-            eval_amt = round(current_quantity * cur_price)
-
-            grouped.append({
-                '티커':        ticker,
-                '종목명':      settings_data.get(ticker, {}).get('name', ticker),
-                '목표비중(%)': target_w,
-                '보유수량':    round(current_quantity, 2),
-                '평단가':      round(avg_price),
-                '현재가':      cur_price,
-                'high52':      price_cache.get(ticker, {}).get('high52', 0),
-                'low52':       price_cache.get(ticker, {}).get('low52', 0),
-                'ma120':       price_cache.get(ticker, {}).get('ma120', 0),
-                '매수금액':    buy_amt,
-                '평가금액':    eval_amt,
-                '손익금액':    eval_amt - buy_amt,
-                '손익률(%)':   round(((cur_price / avg_price) - 1) * 100, 2) if avg_price > 0 else 0,
-            })
-
-        # 현금 행
-        cash_target = settings_data.get('CASH', {}).get('weight', 0)
-        grouped.append({
-            '티커': 'CASH', '종목명': '현금(예수금)', '목표비중(%)': cash_target,
-            '보유수량': round(cash_balance), '평단가': 1, '현재가': 1,
-            'high52': 0, 'low52': 0, 'ma120': 0,
-            '매수금액': round(cash_balance), '평가금액': round(cash_balance), '손익률(%)': 0.0, '손익금액': 0,
-        })
-
-        df_res    = pd.DataFrame(grouped)
-        total_val = df_res['평가금액'].sum()
-        df_res['현재비중(%)']  = round(df_res['평가금액'] / total_val * 100, 2) if total_val > 0 else 0
-        df_res['비중오차(%p)'] = round(df_res['현재비중(%)'] - df_res['목표비중(%)'], 2)
-        result[acc] = df_res.to_dict('records')
+    # 8. 통합 현황 계산
+    result['통합'] = _build_status_rows(
+        df_all.copy() if not df_all.empty else pd.DataFrame(),
+        all_ticker_info, all_ticker_info, cash_by_acc['통합'],
+        combined_target_map, show_zero_holding=True
+    )
 
     return result
 
@@ -1139,9 +1187,9 @@ def favicon():
 
 @app.route('/', methods=['GET'])
 def index():
-    settings_data = get_portfolio_settings()
-    telegram_config = get_telegram_config()
-    alerts = get_alert_settings()
+    settings_data    = get_all_ticker_info()   # 종목 전체 통합 정보 (이름·통화 등)
+    telegram_config  = get_telegram_config()
+    alerts           = get_alert_settings()
 
     # 원장 데이터: 계좌별, 최신순
     ledger_data = {}
@@ -1152,7 +1200,7 @@ def index():
             ticker = r.get('ticker', '-')
             name   = settings_data.get(ticker, {}).get('name', '') if ticker != '-' else ''
             display.append({
-                'is_last':      (i == 0),   # 파일 내 마지막 행만 삭제 허용
+                'is_last':      (i == 0),
                 'timestamp':    str(r.get('timestamp', ''))[:16],
                 'type_ko':      TYPE_KO.get(r.get('type', ''), r.get('type', '')),
                 'ticker':       ticker,
@@ -1164,7 +1212,16 @@ def index():
             })
         ledger_data[acc] = display
 
-    settings_rows    = read_settings_rows()
+    # 계좌별 설정 행 (설정 탭 테이블용)
+    settings_rows_by_account = {acc: read_settings_rows(acc) for acc in ACCOUNTS}
+    # 거래 입력 드롭다운용: 전체 계좌 설정 중복 제거 합집합
+    seen_drop = set()
+    all_settings_rows = []
+    for acc in ACCOUNTS:
+        for idx, row in settings_rows_by_account[acc]:
+            if row[0] not in seen_drop:
+                all_settings_rows.append((idx, row))
+                seen_drop.add(row[0])
     
     # 알림 대상 종목들도 시세 조회 대상에 포함하여 52주 데이터 등을 확보
     alert_tickers = [a['ticker'] for a in alerts if a.get('type') == 'PRICE']
@@ -1296,7 +1353,8 @@ def index():
 
     return render_template('index.html',
                            ledger_data=ledger_data,
-                           settings_rows=settings_rows,
+                           all_settings_rows=all_settings_rows,
+                           settings_rows_by_account=settings_rows_by_account,
                            settings_data=settings_data,
                            status=portfolio_status,
                            summary_stats=summary_stats,
@@ -1321,7 +1379,7 @@ def add_tx(account):
     if account not in ACCOUNTS:
         return redirect(url_for('index'))
 
-    settings_data = get_portfolio_settings()
+    settings_data = get_all_ticker_info()
     tx_type = request.form.get('tx_type', '').strip()
     ticker  = request.form.get('ticker', '').strip() or '-'
 
@@ -1382,8 +1440,10 @@ def delete_last(account):
     return redirect(url_for('index') + f'?tab={tab}')
 
 
-@app.route('/add_setting', methods=['POST'])
-def add_setting():
+@app.route('/add_setting/<account>', methods=['POST'])
+def add_setting(account):
+    if account not in ACCOUNTS:
+        return redirect(url_for('index') + '?tab=settings')
     ticker   = request.form.get('set_ticker',   '').strip()
     name     = request.form.get('set_name',     '').strip()
     cls      = request.form.get('set_class',    '').strip()
@@ -1394,8 +1454,9 @@ def add_setting():
     except ValueError:
         weight = 0.0
     if ticker and name:
-        write_header = not os.path.exists(SETTINGS_FILE)
-        with open(SETTINGS_FILE, 'a', encoding='utf-8', newline='') as f:
+        path = SETTINGS_FILES[account]
+        write_header = not os.path.exists(path)
+        with open(path, 'a', encoding='utf-8', newline='') as f:
             w = csv.writer(f, delimiter='\t')
             if write_header:
                 w.writerow(['티커', '종목명', '자산군', '목표비중', '활성화', '통화'])
@@ -1403,14 +1464,18 @@ def add_setting():
     return redirect(url_for('index') + '?tab=settings')
 
 
-@app.route('/delete_setting/<int:row_idx>', methods=['POST'])
-def delete_setting(row_idx):
-    delete_setting_row(row_idx)
+@app.route('/delete_setting/<account>/<int:row_idx>', methods=['POST'])
+def delete_setting(account, row_idx):
+    if account in ACCOUNTS:
+        delete_setting_row(account, row_idx)
     return redirect(url_for('index') + '?tab=settings')
 
-@app.route('/update_all_settings', methods=['POST'])
-def update_all_settings():
-    """설정 탭에서 체크박스 및 비중 변경 사항을 일괄 저장합니다."""
+
+@app.route('/update_all_settings/<account>', methods=['POST'])
+def update_all_settings(account):
+    """계좌별 설정 탭에서 체크박스 및 비중 변경 사항을 일괄 저장합니다."""
+    if account not in ACCOUNTS:
+        return redirect(url_for('index') + '?tab=settings')
     tickers    = request.form.getlist('ticker')
     names      = request.form.getlist('name')
     classes    = request.form.getlist('class')
@@ -1418,11 +1483,12 @@ def update_all_settings():
     actives    = request.form.getlist('active')
     currencies = request.form.getlist('currency')
 
-    with open(SETTINGS_FILE, 'w', encoding='utf-8', newline='') as f:
+    path = SETTINGS_FILES[account]
+    with open(path, 'w', encoding='utf-8', newline='') as f:
         w = csv.writer(f, delimiter='\t')
         w.writerow(['티커', '종목명', '자산군', '목표비중', '활성화', '통화'])
         for i in range(len(tickers)):
-            t        = tickers[i]
+            t         = tickers[i]
             is_active = 'Y' if t in actives else 'N'
             currency  = currencies[i] if i < len(currencies) else 'KRW'
             w.writerow([t, names[i], classes[i], weights[i], is_active, currency])
