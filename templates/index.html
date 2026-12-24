@@ -2,8 +2,11 @@
 <html lang="ko">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>포트폴리오 관리 시스템</title>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom"></script>
     <style>
         body { font-family: 'Malgun Gothic', sans-serif; padding: 20px; color: #333; background-color: #f5f6fa; }
         .header { background-color: #2c3e50; color: white; padding: 15px 20px; border-radius: 5px 5px 0 0; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; }
@@ -28,8 +31,9 @@
         .btn-delete:hover { background-color: #c82333; }
         .btn-refresh { padding: 7px 14px; background-color: #17a2b8; color: white; border: none; cursor: pointer; font-weight: bold; border-radius: 3px; }
 
-        .market-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px; margin-bottom: 25px; }
+        .market-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px; margin-bottom: 25px; }
         .market-card { background: #fff; padding: 15px; border-radius: 8px; border: 1px solid #eee; box-shadow: 0 2px 4px rgba(0,0,0,0.05); }
+        .insight-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px; margin-bottom: 20px; }
         .market-card h5 { margin: 0 0 8px 0; color: #666; font-size: 0.85em; }
         .market-card .val { font-size: 1.3em; font-weight: bold; color: #2d3436; }
         .market-card .chg { font-size: 0.85em; margin-left: 6px; font-weight: bold; }
@@ -47,6 +51,8 @@
         .badge-buy      { background:#d4edda; color:#155724; }
         .badge-sell     { background:#f8d7da; color:#721c24; }
         .badge-deposit  { background:#d1ecf1; color:#0c5460; }
+        .badge-withdrawal { background:#ffe0b2; color:#e65100; }
+        .badge-adjust   { background:#e0d4f7; color:#5b21b6; }
         .badge-dividend { background:#fff3cd; color:#856404; }
         .badge-interest { background:#e2e3e5; color:#383d41; }
         .badge-other    { background:#e2e3e5; color:#383d41; }
@@ -59,6 +65,23 @@
         #toast { visibility: hidden; min-width: 300px; background-color: rgba(44, 62, 80, 0.95); color: #fff; text-align: center; border-radius: 8px; padding: 18px 24px; position: fixed; z-index: 1000; left: 50%; top: 50%; transform: translate(-50%, -50%); font-size: 1em; box-shadow: 0 6px 16px rgba(0,0,0,0.2); opacity: 0; transition: opacity 0.3s, visibility 0.3s; white-space: pre-line; line-height: 1.5; font-weight: bold; pointer-events: none; }
         #toast.show { visibility: visible; opacity: 1; }
         #toast.toast-error { background-color: rgba(231, 76, 60, 0.95); }
+
+        /* ── 모바일 대응 ── */
+        /* 카드 그리드: 한 줄에 다 안 들어가면 중간 열 수로 쪼개지 않고 바로 1열로 쌓음 */
+        @media (max-width: 900px) {
+            .insight-grid { grid-template-columns: 1fr; }
+            .market-grid  { grid-template-columns: 1fr; }
+        }
+        @media (max-width: 700px) {
+            body { padding: 8px; }
+            .header { flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px 15px; }
+            .tab button { font-size: 10.5px; padding: 10px 3px; }
+            .tabcontent { padding: 12px; }
+            table { display: block; overflow-x: auto; white-space: nowrap; }
+            .chart-container { flex-direction: column; }
+            .chart-box { width: 100%; }
+            .alert-form-bar { flex-wrap: wrap; }
+        }
     </style>
 </head>
 <body>
@@ -87,8 +110,8 @@
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
         <h3 style="margin:0;">📊 포트폴리오 요약</h3>
         <div style="text-align: right;">
-            <form action="{{ url_for('refresh_prices') }}" method="POST" style="margin-bottom: 5px;">
-                <button type="submit" class="btn-refresh">🔄 실시간 정보 갱신</button>
+            <form action="{{ url_for('refresh_prices') }}" method="POST" style="margin-bottom: 5px;" onsubmit="return handleRefreshClick(this)">
+                <button type="submit" class="btn-refresh" id="refreshPricesBtn">🔄 실시간 정보 갱신</button>
             </form>
             <div style="font-size: 0.78em; color: #666; display: flex; gap: 12px; justify-content: flex-end; font-family: 'Consolas', monospace;">
                 <span>🕒 <span style="color:#888;">최근:</span> <strong>{{ last_updated }}</strong></span>
@@ -96,9 +119,38 @@
             </div>
         </div>
     </div>
+    {% if price_errors %}
+    <div style="background:#fff3cd; border:1px solid #ffe08a; color:#856404; border-radius:6px; padding:10px 14px; margin-bottom:15px; font-size:0.88em;">
+        ⚠️ 시세를 가져오지 못해 <strong>평단가로 대신 계산한 종목</strong>이 있습니다: {{ price_errors | join(', ') }}
+        — 해당 종목의 손익은 0으로 보이며, 이 상태에서는 가치 추이 기록을 저장하지 않습니다.
+    </div>
+    {% endif %}
+    {% if not status or not status.get('통합') %}
+        <p>데이터가 없습니다. 거래 내역을 입력해주세요.</p>
+    {% else %}
+
+    <details id="historyDetails" open style="margin-bottom:20px;">
+        <summary>📈 포트폴리오 가치 추이</summary>
+        <div style="padding:15px; background:#fafafa; border-radius:8px; border:1px solid #eee; margin-top:12px;">
+            {% if history and history|length > 1 %}
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                <span style="font-size:0.78em; color:#999;">🖱️ 휠로 확대/축소 · 드래그로 이동</span>
+                <button type="button" onclick="window.resetHistoryChartZoom && window.resetHistoryChartZoom()"
+                        class="btn-refresh" style="padding:4px 12px; font-size:0.8em;">🔍 전체 기간 보기</button>
+            </div>
+            <div style="position:relative; height:300px;">
+                <canvas id="historyChart"></canvas>
+            </div>
+            {% else %}
+            <p style="text-align:center; color:#aaa; padding:30px 0; margin:0;">
+                데이터가 쌓이는 중입니다. 평일 장중에 1시간마다 자동 기록됩니다.
+            </p>
+            {% endif %}
+        </div>
+    </details>
 
     <div class="market-grid">
-        {% for sym in ['USD','JPY','CNY'] %}
+        {% for sym in ['USD','JPY','CNY','EUR'] %}
         <div class="market-card">
             <h5>{{ exchange[sym]['name'] }}</h5>
             <div class="val">{{ exchange[sym]['value'] }}
@@ -114,27 +166,27 @@
         {% endfor %}
     </div>
 
-    {% if not status or not status.get('통합') %}
-        <p>데이터가 없습니다. 거래 내역을 입력해주세요.</p>
-    {% else %}
+    {% if today_pnl or dollar_exposure or (period_pnl and period_pnl.monthly) or rebalance_status %}
+    <div class="insight-grid">
 
-    <details id="historyDetails" style="margin-bottom:14px;">
-        <summary>📈 포트폴리오 가치 추이</summary>
-        <div style="padding:15px; background:#fafafa; border-radius:8px; border:1px solid #eee; margin-top:12px;">
-            {% if history and history|length > 1 %}
-            <div style="position:relative; height:300px;">
-                <canvas id="historyChart"></canvas>
+        <!-- 오늘 손익 카드 -->
+        {% if today_pnl %}
+        {% set tpnl_color = '#d63031' if today_pnl.pnl > 0 else '#0984e3' if today_pnl.pnl < 0 else '#636e72' %}
+        <div style="background:#fff; border:1px solid #eee; border-radius:8px; padding:16px; box-shadow:0 2px 4px rgba(0,0,0,0.05);">
+            <div style="font-size:0.82em; color:#888; margin-bottom:6px;">☀️ 오늘 손익</div>
+            <div style="font-size:1.7em; font-weight:bold; color:{{ tpnl_color }}; line-height:1.1;">
+                {{ "{:+,.0f}".format(today_pnl.pnl) }}원
             </div>
-            {% else %}
-            <p style="text-align:center; color:#aaa; padding:30px 0; margin:0;">
-                데이터가 쌓이는 중입니다. 1시간마다 자동 기록됩니다.
-            </p>
-            {% endif %}
+            <div style="font-size:0.8em; color:#aaa; margin-top:8px; line-height:1.6;">
+                수익률: <span style="color:{{ tpnl_color }}; font-weight:bold;">{{ today_pnl.roi }}%</span><br>
+                <span style="color:#bbb;">전 거래일 마지막 기록 대비 · 입출금 효과 제외</span>
+            </div>
         </div>
-    </details>
-
-    {% if dollar_exposure or (period_pnl and period_pnl.monthly) or rebalance_status %}
-    <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:15px; margin-bottom:20px;">
+        {% else %}
+        <div style="background:#fff; border:1px solid #eee; border-radius:8px; padding:16px; box-shadow:0 2px 4px rgba(0,0,0,0.05); display:flex; align-items:center; justify-content:center; color:#ccc; font-size:0.85em;">
+            오늘 스냅샷이 더 쌓이면 표시됩니다.
+        </div>
+        {% endif %}
 
         <!-- 달러 노출도 카드 -->
         {% if dollar_exposure %}
@@ -145,6 +197,7 @@
                 USD 자산: ₩{{ "{:,.0f}".format(dollar_exposure.usd_eval) }}<br>
                 환율 1% 변동 시 ±₩{{ "{:,.0f}".format(dollar_exposure.sensitivity) }} 영향
                 {% if dollar_exposure.usd_rate %}<br><span style="color:#bbb;">현재 환율 $1 = ₩{{ dollar_exposure.usd_rate }}</span>{% endif %}
+                {% if dollar_exposure.hedged_eval %}<br><span style="color:#bbb;">환헤지(H) ₩{{ "{:,.0f}".format(dollar_exposure.hedged_eval) }} 제외</span>{% endif %}
             </div>
         </div>
         {% else %}
@@ -163,14 +216,14 @@
                 {{ "{:+,.0f}".format(lm.pnl) }}원
             </div>
             <div style="font-size:0.8em; color:#aaa; margin-top:8px; line-height:1.6;">
-                수익률: <span style="color:{{ pnl_color }}; font-weight:bold;">{{ lm.roi }}%</span><br>
+                수익률(TWR): <span style="color:{{ pnl_color }}; font-weight:bold;">{{ lm.roi }}%</span><br>
                 {% if period_pnl.monthly|length > 1 %}
                 {% set pm = period_pnl.monthly[-2] %}
                 전월 ({{ pm.period }}): {{ "{:+,.0f}".format(pm.pnl) }}원 ({{ pm.roi }}%)
                 {% endif %}
                 {% if period_pnl.yearly %}
                 {% set cur_year = period_pnl.yearly[-1] %}
-                <br>올해 누적: {{ "{:+,.0f}".format(cur_year.pnl) }}원
+                <br>올해 누적: {{ "{:+,.0f}".format(cur_year.pnl) }}원 ({{ cur_year.roi }}%)
                 {% endif %}
             </div>
         </div>
@@ -186,12 +239,14 @@
         {% set lv_color = '#00b894' if lv == 'good' else '#e17055' if lv == 'warning' else '#d63031' %}
         {% set lv_icon  = '🟢' if lv == 'good' else '🟡' if lv == 'warning' else '🔴' %}
         {% set lv_text  = '균형 유지 중' if lv == 'good' else '점검 권장' if lv == 'warning' else '리밸런싱 필요' %}
-        <div style="background:#fff; border:2px solid {{ lv_color }}; border-radius:8px; padding:16px; box-shadow:0 2px 4px rgba(0,0,0,0.05);">
-            <div style="font-size:0.82em; color:#888; margin-bottom:6px;">⚖️ 리밸런싱 신호등</div>
+        <div style="background:#fff; border:2px solid {{ lv_color }}; border-radius:8px; padding:16px; box-shadow:0 2px 4px rgba(0,0,0,0.05); cursor:pointer;"
+             onclick="document.querySelector('.tablinks[onclick*=RebalanceTab]').click()"
+             title="클릭하면 리밸런싱 계산기 탭으로 이동합니다">
+            <div style="font-size:0.82em; color:#888; margin-bottom:6px;">⚖️ 리밸런싱 신호등 <span style="color:#ccc; font-weight:normal;">(클릭 시 계산기로 이동)</span></div>
             <div style="font-size:1.5em; font-weight:bold; color:{{ lv_color }}; line-height:1.1;">{{ lv_icon }} {{ lv_text }}</div>
             <div style="font-size:0.8em; color:#aaa; margin-top:8px; line-height:1.6;">
                 최대 오차: <strong>{{ rebalance_status.max_dev }}%p</strong><br>
-                3%p↑ {{ rebalance_status.count_warn }}개 &nbsp;/&nbsp; 5%p↑ {{ rebalance_status.count_danger }}개
+                {{ rebalance_status.warn_threshold | round(1) }}%p↑ {{ rebalance_status.count_warn }}개 &nbsp;/&nbsp; {{ rebalance_status.danger_threshold | round(1) }}%p↑ {{ rebalance_status.count_danger }}개
                 (총 {{ rebalance_status.total }}개 종목)
             </div>
         </div>
@@ -199,6 +254,61 @@
 
     </div>
     {% endif %}
+
+    {% macro limit_bar(pct) %}
+    <div style="background:#eee; border-radius:4px; height:8px; margin:8px 0 6px 0; overflow:hidden;">
+        <div style="width:{{ pct }}%; height:100%; background:{{ '#d63031' if pct >= 100 else '#e17055' if pct >= 80 else '#0984e3' }};"></div>
+    </div>
+    {% endmacro %}
+    <div class="insight-grid">
+        <!-- 성과·위험 카드 -->
+        {% if risk_stats %}
+        {% set tw_color = '#d63031' if risk_stats.twr > 0 else '#0984e3' if risk_stats.twr < 0 else '#636e72' %}
+        <div style="background:#fff; border:1px solid #eee; border-radius:8px; padding:16px; box-shadow:0 2px 4px rgba(0,0,0,0.05);" title="시간가중수익률(TWR): 입금 규모와 시점의 영향을 제거한 순수 운용 성과입니다.">
+            <div style="font-size:0.82em; color:#888; margin-bottom:6px;">📐 운용 성과 <span style="color:#ccc;">({{ risk_stats.start }}~)</span></div>
+            <div style="font-size:1.7em; font-weight:bold; color:{{ tw_color }}; line-height:1.1;">{{ "{:+.2f}".format(risk_stats.twr) }}%</div>
+            <div style="font-size:0.8em; color:#aaa; margin-top:8px; line-height:1.6;">
+                {% if risk_stats.twr_annual is not none %}연환산 {{ risk_stats.twr_annual }}% · {% endif %}최대낙폭(MDD) <strong style="color:#0984e3;">{{ risk_stats.mdd }}%</strong>
+                {% if risk_stats.vol is not none %}<br>연환산 변동성 {{ risk_stats.vol }}%{% endif %}
+                {% for b in benchmarks %}<br><span style="color:#bbb;">{{ b.name }} 동기간 {{ "{:+.2f}".format(b.ret) }}%</span>{% endfor %}
+            </div>
+        </div>
+        {% else %}
+        <div style="background:#fff; border:1px solid #eee; border-radius:8px; padding:16px; box-shadow:0 2px 4px rgba(0,0,0,0.05); display:flex; align-items:center; justify-content:center; color:#ccc; font-size:0.85em;">
+            운용 성과는 기록이 쌓이면 표시됩니다.
+        </div>
+        {% endif %}
+
+        {% if contribution %}
+        <div style="background:#fff; border:1px solid #eee; border-radius:8px; padding:16px; box-shadow:0 2px 4px rgba(0,0,0,0.05);" title="원장의 '입금' 거래 합계 기준입니다. 한도는 가입 연도부터 매년 2,000만원씩 누적(최대 1억)됩니다.">
+            <div style="font-size:0.82em; color:#888; margin-bottom:6px;">🏦 ISA 납입 한도 <span style="color:#ccc;">(가입 {{ contribution.isa.years }}년차)</span></div>
+            <div style="font-size:1.3em; font-weight:bold; color:#2d3436; line-height:1.1;">₩{{ "{:,.0f}".format(contribution.isa.used) }}</div>
+            {{ limit_bar(contribution.isa.pct) }}
+            <div style="font-size:0.8em; color:#aaa; line-height:1.6;">
+                누적 한도 ₩{{ "{:,.0f}".format(contribution.isa.limit) }} 중 {{ contribution.isa.pct }}%<br>
+                남은 한도 <strong>₩{{ "{:,.0f}".format(contribution.isa.remain) }}</strong> · 올해 납입 ₩{{ "{:,.0f}".format(contribution.isa.year) }}
+            </div>
+        </div>
+        <div style="background:#fff; border:1px solid #eee; border-radius:8px; padding:16px; box-shadow:0 2px 4px rgba(0,0,0,0.05);" title="연금저축과 IRP를 합산한 연간 납입 한도입니다. 원장의 '입금' 거래 기준입니다.">
+            <div style="font-size:0.82em; color:#888; margin-bottom:6px;">🧓 연금 납입 한도 <span style="color:#ccc;">({{ contribution.year }}년)</span></div>
+            <div style="font-size:1.3em; font-weight:bold; color:#2d3436; line-height:1.1;">₩{{ "{:,.0f}".format(contribution.pension.used) }}</div>
+            {{ limit_bar(contribution.pension.pct) }}
+            <div style="font-size:0.8em; color:#aaa; line-height:1.6;">
+                연 한도 ₩{{ "{:,.0f}".format(contribution.pension.limit) }} 중 {{ contribution.pension.pct }}%<br>
+                연금저축 ₩{{ "{:,.0f}".format(contribution.pension.pension) }} · IRP ₩{{ "{:,.0f}".format(contribution.pension.irp) }}
+            </div>
+        </div>
+        <div style="background:#fff; border:1px solid #eee; border-radius:8px; padding:16px; box-shadow:0 2px 4px rgba(0,0,0,0.05);" title="연금저축은 600만원까지, IRP와 합산해 900만원까지 세액공제 대상입니다.">
+            <div style="font-size:0.82em; color:#888; margin-bottom:6px;">🧾 세액공제 대상 납입 <span style="color:#ccc;">({{ contribution.year }}년)</span></div>
+            <div style="font-size:1.3em; font-weight:bold; color:#2d3436; line-height:1.1;">₩{{ "{:,.0f}".format(contribution.deduct.used) }}</div>
+            {{ limit_bar(contribution.deduct.pct) }}
+            <div style="font-size:0.8em; color:#aaa; line-height:1.6;">
+                공제 한도 ₩{{ "{:,.0f}".format(contribution.deduct.limit) }} 중 {{ contribution.deduct.pct }}%<br>
+                {% if contribution.deduct.remain > 0 %}한도까지 <strong>₩{{ "{:,.0f}".format(contribution.deduct.remain) }}</strong> 더 납입 가능{% else %}올해 공제 한도를 모두 채웠습니다{% endif %}
+            </div>
+        </div>
+        {% endif %}
+    </div>
 
     <details id="chartDetails" style="margin-bottom:28px;">
         <summary>📊 자산 배분 비중 차트 보기</summary>
@@ -240,6 +350,34 @@
                 </div>
                 {% endif %}
             </div>
+            {% if stats %}
+            <div style="font-size:0.82em; color:#666; margin:-4px 0 10px 2px; line-height:1.7;">
+                손익 구성 —
+                평가손익 <strong>{{ "{:+,.0f}".format(stats.unrealized) }}</strong> ·
+                실현손익 <strong>{{ "{:+,.0f}".format(stats.realized) }}</strong> ·
+                분배금 <strong>{{ "{:+,.0f}".format(stats.dividend) }}</strong> ·
+                이자·기타 <strong>{{ "{:+,.0f}".format(stats.interest_other) }}</strong> ·
+                수수료·세금 <strong>{{ "{:+,.0f}".format(-stats.fee) }}</strong>
+                <span style="color:#aaa;">(원)</span>
+            </div>
+            {% endif %}
+            {% set classes = class_alloc.get(acc_name, []) if class_alloc else [] %}
+            {% if classes %}
+            <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+                {% for c in classes %}
+                {% set cdev = c.dev | abs %}
+                <div style="border:1px solid #e3e7eb; border-radius:6px; padding:6px 12px; font-size:0.82em; background:#fff;">
+                    <span style="color:#888;">{{ c.cls }}</span>
+                    <strong style="margin-left:4px;">{{ c.current }}%</strong>
+                    <span style="color:#aaa;">/ 목표 {{ c.target }}%</span>
+                    <span style="color:{% if c.dev > 0 %}red{% elif c.dev < 0 %}blue{% else %}#999{% endif %}; margin-left:4px;">
+                        {% if rebalance_status and cdev >= rebalance_status.danger_threshold %}🔴{% elif rebalance_status and cdev >= rebalance_status.warn_threshold %}🟡{% endif %}
+                        {{ "{:+.2f}".format(c.dev) }}%p
+                    </span>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
 
             <table style="margin-top:10px;">
                 <thead><tr>
@@ -266,7 +404,7 @@
                     <td>{{ item['보유수량'] }}</td>
                     <td>₩{{ "{:,.0f}".format(item['평단가']) }}</td>
                     <td>
-                        ₩{{ "{:,.0f}".format(item['현재가']) }}
+                        ₩{{ "{:,.0f}".format(item['현재가']) }}{% if item['시세오류'] %} <span title="시세 조회 실패 — 평단가로 대체">⚠️</span>{% endif %}
                         {% if item['티커'] != 'CASH' and (item['high52'] > 0 or item['low52'] > 0) %}
                         <div style="font-size: 0.72em; color: #999; margin-top: 2px;">
                             <span title="52주 최고">H: {{ "{:,.0f}".format(item['high52']) }}</span> / <span title="52주 최저">L: {{ "{:,.0f}".format(item['low52']) }}</span>
@@ -279,6 +417,11 @@
                         <div style="font-size: 0.72em; opacity: 0.8; margin-top: 2px;">
                             ({{ "{:+,.0f}".format(item['손익금액']) }}원)
                         </div>
+                        {% if item['실현손익'] or item['분배금'] %}
+                        <div style="font-size: 0.68em; color:#888; margin-top: 2px;" title="실현손익·분배금·수수료를 모두 반영한 총손익: {{ '{:+,.0f}'.format(item['총손익']) }}원">
+                            실현 {{ "{:+,.0f}".format(item['실현손익']) }} · 분배 {{ "{:+,.0f}".format(item['분배금']) }}
+                        </div>
+                        {% endif %}
                     </td>
                 </tr>
                 {% endfor %}
@@ -310,23 +453,28 @@
     <form action="{{ url_for('add_tx', account=acc) }}" method="POST">
         <table>
             <thead><tr>
-                <th style="width:9%;">유형</th>
-                <th style="width:19%;">티커</th>
-                <th style="width:8%;">수량</th>
-                <th style="width:9%;">단가</th>
-                <th style="width:12%;">금액(입출금/배당)</th>
-                <th style="width:30%;">메모</th>
+                <th style="width:13%;">거래일시</th>
+                <th style="width:8%;">유형</th>
+                <th style="width:17%;">티커</th>
+                <th style="width:7%;">수량</th>
+                <th style="width:8%;">단가</th>
+                <th style="width:11%;">금액(입출금/배당)</th>
+                <th style="width:7%;">수수료·세금</th>
+                <th style="width:19%;">메모</th>
                 <th style="width:7%;">입력</th>
             </tr></thead>
             <tbody>
                 <tr class="input-row">
+                    <td><input type="datetime-local" step="60" name="tx_datetime" id="dt_{{ acc }}"></td>
                     <td>
                         <select name="tx_type" id="txtype_{{ acc }}" onchange="onTypeChange('{{ acc }}')">
                             <option value="BUY">매수</option>
                             <option value="SELL">매도</option>
                             <option value="DEPOSIT">입금</option>
+                            <option value="WITHDRAWAL">출금</option>
                             <option value="DIVIDEND">분배금</option>
                             <option value="INTEREST">이자</option>
+                            <option value="ADJUST">수량조정</option>
                             <option value="OTHER">기타</option>
                         </select>
                     </td>
@@ -343,32 +491,91 @@
                     <td><input type="number" step="0.01" name="quantity" id="qty_{{ acc }}" placeholder="수량"></td>
                     <td><input type="number" name="price" id="price_{{ acc }}" placeholder="단가"></td>
                     <td><input type="number" name="cash_amount" id="ca_{{ acc }}" placeholder="금액" style="display:none;"></td>
+                    <td><input type="number" name="fee" id="fee_{{ acc }}" placeholder="0" min="0"></td>
                     <td><input type="text" name="note" id="note_{{ acc }}" placeholder="메모 (선택)"></td>
                     <td><button type="submit" class="btn-add">입력</button></td>
                 </tr>
             </tbody>
         </table>
+        <p style="margin:4px 0 0 0;font-size:0.78em;color:#888;">
+            ※ 거래일시를 비워두면 지금 시각으로 기록됩니다. 과거 날짜를 지정하면 해당 시점에 삽입되어 이후 잔고가 자동 재계산됩니다.<br>
+            ※ 수수료·세금을 입력하면 매수는 (수량×단가 + 수수료), 매도는 (수량×단가 − 수수료)만큼 예수금이 변동합니다. 평단가에는 포함되지 않습니다.
+        </p>
     </form>
+
+    <div id="editbox_{{ acc }}" style="display:none;margin-top:14px;background:#fff9e6;border:1px solid #ffe08a;border-radius:6px;padding:12px 14px;">
+        <h4 style="margin:0 0 6px 0;color:#856404;">✏️ 거래 수정</h4>
+        <form id="editform_{{ acc }}" action="" method="POST">
+            <table>
+                <thead><tr>
+                    <th style="width:13%;">거래일시</th>
+                    <th style="width:8%;">유형</th>
+                    <th style="width:17%;">티커</th>
+                    <th style="width:7%;">수량</th>
+                    <th style="width:8%;">단가</th>
+                    <th style="width:11%;">금액(입출금/배당)</th>
+                    <th style="width:7%;">수수료·세금</th>
+                    <th style="width:19%;">메모</th>
+                    <th style="width:10%;">처리</th>
+                </tr></thead>
+                <tbody>
+                    <tr class="input-row">
+                        <td><input type="datetime-local" step="60" name="tx_datetime" id="dt_edit_{{ acc }}"></td>
+                        <td>
+                            <select name="tx_type" id="txtype_edit_{{ acc }}" onchange="onTypeChange('edit_{{ acc }}')">
+                                <option value="BUY">매수</option>
+                                <option value="SELL">매도</option>
+                                <option value="DEPOSIT">입금</option>
+                                <option value="WITHDRAWAL">출금</option>
+                                <option value="DIVIDEND">분배금</option>
+                                <option value="INTEREST">이자</option>
+                                <option value="ADJUST">수량조정</option>
+                                <option value="OTHER">기타</option>
+                            </select>
+                        </td>
+                        <td>
+                            <select name="ticker" id="ticker_edit_{{ acc }}">
+                                <option value="">-- 선택 --</option>
+                                {% for _, row in all_settings_rows %}
+                                    <option value="{{ row[0] }}">{{ row[0] }} {{ row[1] }}</option>
+                                {% endfor %}
+                            </select>
+                        </td>
+                        <td><input type="number" step="0.01" name="quantity" id="qty_edit_{{ acc }}" placeholder="수량"></td>
+                        <td><input type="number" name="price" id="price_edit_{{ acc }}" placeholder="단가"></td>
+                        <td><input type="number" name="cash_amount" id="ca_edit_{{ acc }}" placeholder="금액" style="display:none;"></td>
+                        <td><input type="number" name="fee" id="fee_edit_{{ acc }}" placeholder="0"></td>
+                        <td><input type="text" name="note" id="note_edit_{{ acc }}" placeholder="메모 (선택)"></td>
+                        <td>
+                            <input type="hidden" name="expect" id="expect_edit_{{ acc }}">
+                            <button type="submit" class="btn-add">저장</button>
+                            <button type="button" class="btn-delete" onclick="cancelEdit('{{ acc }}')">취소</button>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </form>
+    </div>
 
     <h4 style="margin:18px 0 6px 0;color:#2c3e50;">
         📋 거래 내역
-        <span style="font-size:0.78em;color:#888;font-weight:normal;">최신순 · 🟡 마지막 행만 삭제 가능</span>
+        <span style="font-size:0.78em;color:#888;font-weight:normal;">최신순 · 🟡 최신 거래 · 모든 행 수정/삭제 가능</span>
     </h4>
     <table>
         <thead><tr>
-            <th style="width:13%;">일시</th>
+            <th style="width:12%;">일시</th>
             <th style="width:7%;">유형</th>
             <th style="width:8%;">티커</th>
-            <th style="width:18%;">종목명/메모</th>
-            <th style="width:7%;">수량</th>
-            <th style="width:9%;">단가</th>
-            <th style="width:11%;">현금변동</th>
-            <th style="width:12%;">잔고</th>
-            <th style="width:7%;">삭제</th>
+            <th style="width:17%;">종목명/메모</th>
+            <th style="width:6%;">수량</th>
+            <th style="width:8%;">단가</th>
+            <th style="width:10%;">현금변동</th>
+            <th style="width:11%;">잔고</th>
+            <th style="width:11%;">관리</th>
         </tr></thead>
         <tbody>
         {% for row in ledger_data[acc] %}
-            {% set bmap = {'매수':'buy','매도':'sell','입금':'deposit','분배금':'dividend','이자':'interest','기타':'other'} %}
+            {% set bmap = {'매수':'buy','매도':'sell','입금':'deposit','출금':'withdrawal','분배금':'dividend','이자':'interest','수량조정':'adjust','기타':'other'} %}
             <tr {% if row.is_last %}class="last-row"{% endif %}>
                 <td style="font-size:0.78em;color:#555;">{{ row.timestamp }}</td>
                 <td><span class="badge badge-{{ bmap.get(row.type_ko,'other') }}">{{ row.type_ko }}</span></td>
@@ -383,12 +590,18 @@
                     {% if row.balance_after %}₩{{ "{:,.0f}".format(row.balance_after|float) }}{% endif %}
                 </td>
                 <td>
-                    {% if row.is_last %}
-                    <form action="{{ url_for('delete_last', account=acc) }}" method="POST"
-                          onsubmit="return confirm('마지막 거래({{ row.timestamp }})를 삭제하시겠습니까?');">
+                    <button type="button" class="btn-add" style="background-color:#ffc107;color:#333;padding:4px 9px;font-size:12px;"
+                        id="editbtn_{{ acc }}_{{ row.row_idx }}"
+                        data-type="{{ row.type }}" data-ticker="{{ '' if row.ticker == '-' else row.ticker }}"
+                        data-qty="{{ row.quantity }}" data-price="{{ row.price }}" data-cash="{{ row.cash_delta }}"
+                        data-note="{{ row.note }}" data-dt="{{ row.dt_local }}"
+                        data-fee="{{ row.fee }}" data-expect="{{ row.expect }}"
+                        onclick="startEdit('{{ acc }}', {{ row.row_idx }})">수정</button>
+                    <form action="{{ url_for('delete_row', account=acc, row_idx=row.row_idx) }}" method="POST" style="display:inline;"
+                          onsubmit="return confirm('이 거래({{ row.timestamp }})를 삭제하시겠습니까?\n삭제 후 이후 잔고가 자동 재계산됩니다.');">
+                        <input type="hidden" name="expect" value="{{ row.expect }}">
                         <button type="submit" class="btn-delete">삭제</button>
                     </form>
-                    {% endif %}
                 </td>
             </tr>
         {% endfor %}
@@ -402,70 +615,115 @@
 {{ ledger_tab('연금저축', 'PensionTab') }}
 
 <div id="RebalanceTab" class="tabcontent">
-    <h3 style="margin-top:0;">⚖️ 리밸런싱 추천 (추가 매수 가이드)</h3>
+    <h3 style="margin-top:0;">⚖️ 리밸런싱 계산기</h3>
     <p style="font-size: 0.88em; color: #666; margin-bottom: 20px;">
-        현재 보유 중인 <strong>통합 예수금</strong>을 활용하여 각 종목의 목표 비중에 도달하기 위해 필요한 수량을 계산한 결과입니다.<br>
-        (※ 매도 없이 매수만으로 오차를 줄이는 방식입니다.)
+        절세계좌끼리는 자금을 옮길 수 없으므로 <strong>계좌별 목표 비중</strong>을 기준으로 계좌마다 따로 계산합니다.<br>
+        <strong>① 예수금 매수안</strong>은 매도 없이 지금 있는 예수금만으로 부족한 종목을 채우고,
+        <strong>② 전체 리밸런싱안</strong>은 초과 종목을 팔아 목표 비중에 맞춥니다.
     </p>
 
     <div class="summary-banner" style="background: #eef2f5; border: 1px solid #dee2e6; margin-bottom: 25px;">
         <div><span>사용 가능한 총 예수금:</span> <strong>₩{{ "{:,.0f}".format(cash_balances.get('통합', 0)|default(0)) }}</strong></div>
-        <div><span>추천 매수 총액:</span> <strong style="color:#d35400;">₩{{ "{:,.0f}".format(total_buy_amt|default(0)) }}</strong></div>
+        <div><span>① 예수금 매수 총액:</span> <strong style="color:#d35400;">₩{{ "{:,.0f}".format(total_buy_amt|default(0)) }}</strong></div>
         <div style="margin-left: auto;">
             <span>매수 후 예상 잔액:</span> <strong>₩{{ "{:,.0f}".format((cash_balances.get('통합', 0)|default(0)) - (total_buy_amt|default(0))) }}</strong>
         </div>
     </div>
 
-    {% if rebalance_by_account %}
-        {% for acc, data in rebalance_by_account.items() %}
-        <div style="margin-bottom: 30px; border: 1px solid #ddd; border-radius: 8px; overflow: hidden;">
-            <div style="background: #f8f9fa; padding: 10px 15px; border-bottom: 1px solid #ddd; display: flex; justify-content: space-between; align-items: center;">
-                <h4 style="margin:0; color:#2c3e50;">🏦 {{ acc }} 계좌 추천</h4>
-                <span style="font-size: 0.85em; color: #666;">가용 예수금: ₩{{ "{:,.0f}".format(data.cash) }}</span>
-            </div>
+    {% for acc, data in rebalance_by_account.items() %}
+    <div style="margin-bottom: 30px; border: 1px solid #ddd; border-radius: 8px; overflow: hidden;">
+        <div style="background: #f8f9fa; padding: 10px 15px; border-bottom: 1px solid #ddd; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+            <h4 style="margin:0; color:#2c3e50;">🏦 {{ acc }} 계좌</h4>
+            <span style="font-size: 0.85em; color: #666;">
+                평가액 ₩{{ "{:,.0f}".format(data.total) }} · 가용 예수금 ₩{{ "{:,.0f}".format(data.cash) }}
+                {% if weight_sums and weight_sums.get(acc) != 100 %}
+                · <strong style="color:#d63031;">⚠️ 목표 비중 합계 {{ weight_sums.get(acc) }}%</strong>
+                {% endif %}
+            </span>
+        </div>
+
+        {% if data.risky_limit %}
+        {% set risky_over = data.risky_pct > data.risky_limit or data.risky_target > data.risky_limit %}
+        <div style="padding: 8px 15px; font-size: 0.85em; border-bottom: 1px solid #eee; background: {{ '#fdecea' if risky_over else '#f4fbf6' }}; color: {{ '#c0392b' if risky_over else '#2e7d32' }};">
+            {{ '⚠️' if risky_over else '✅' }} 위험자산 비중 <strong>{{ data.risky_pct }}%</strong> (목표 {{ data.risky_target }}%) / 한도 {{ data.risky_limit | round | int }}%
+            <span style="color:#999;">— 자산군이 채권·현금성이 아닌 종목을 위험자산으로 본 추정치입니다.</span>
+        </div>
+        {% endif %}
+
+        <div style="padding: 10px 15px 4px 15px; font-weight: bold; font-size: 0.9em; color: #2c3e50;">① 예수금 매수안 <span style="font-weight: normal; color: #888;">(매도 없음)</span></div>
+        <table style="margin-top:0; border:none;">
+            <thead>
+                <tr style="background:#fff;">
+                    <th style="width:34%; border-left:none;">종목명</th>
+                    <th style="width:16%;">현재가</th>
+                    <th style="width:14%;">매수 수량</th>
+                    <th style="width:18%;">예상 금액</th>
+                    <th style="width:18%; border-right:none;">매수 후 비중 / 목표</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in data.buys %}
+                <tr>
+                    <td style="text-align:left; border-left:none;"><strong>{{ item.name }}</strong> <small style="color:#888;">{{ item.ticker }}</small></td>
+                    <td>₩{{ "{:,.0f}".format(item.price) }}</td>
+                    <td style="background-color: #e6fffa; font-weight: bold; color: #2c3e50;">{{ item.qty }}주</td>
+                    <td style="font-weight:bold;">₩{{ "{:,.0f}".format(item.amt) }}</td>
+                    <td style="border-right:none;">{{ item.after_pct }}% / {{ item.target }}%</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="5" style="padding: 16px; color: #888;">예수금으로 살 수 있는 부족 종목이 없습니다.</td></tr>
+                {% endfor %}
+            </tbody>
+            <tfoot>
+                <tr style="background: #fdfdfe;">
+                    <td colspan="3" style="text-align:right; font-weight:bold; border-left:none;">매수 소계 / 남는 예수금:</td>
+                    <td colspan="2" style="font-weight:bold; color:#d35400; border-right:none;">₩{{ "{:,.0f}".format(data.buy_total) }} / ₩{{ "{:,.0f}".format(data.cash - data.buy_total) }}</td>
+                </tr>
+            </tfoot>
+        </table>
+
+        <details style="border-top: 1px solid #eee;">
+            <summary style="padding: 10px 15px; font-weight: bold; font-size: 0.9em; color: #2c3e50; cursor: pointer;">
+                ② 전체 리밸런싱안 <span style="font-weight: normal; color: #888;">(매도 {{ data.trades | selectattr('side', 'equalto', 'SELL') | list | length }}건 · 매수 {{ data.trades | selectattr('side', 'equalto', 'BUY') | list | length }}건)</span>
+            </summary>
             <table style="margin-top:0; border:none;">
                 <thead>
                     <tr style="background:#fff;">
-                        <th style="width:30%; border-left:none;">종목명</th>
-                        <th style="width:20%;">현재가</th>
-                        <th style="width:20%;">추천 매수 수량</th>
-                        <th style="width:30%; border-right:none;">예상 매수 금액</th>
+                        <th style="width:10%; border-left:none;">구분</th>
+                        <th style="width:28%;">종목명</th>
+                        <th style="width:14%;">현재가</th>
+                        <th style="width:12%;">수량</th>
+                        <th style="width:18%;">예상 금액</th>
+                        <th style="width:18%; border-right:none;">거래 후 비중 / 목표</th>
                     </tr>
                 </thead>
                 <tbody>
-                    {% for item in data['items'] %}
+                    {% for item in data.trades %}
                     <tr>
-                        <td style="text-align:left; border-left:none;"><strong>{{ item.name }}</strong> <small style="color:#888;">{{ item.ticker }}</small></td>
+                        <td style="border-left:none;"><span class="badge badge-{{ 'sell' if item.side == 'SELL' else 'buy' }}">{{ '매도' if item.side == 'SELL' else '매수' }}</span></td>
+                        <td style="text-align:left;"><strong>{{ item.name }}</strong> <small style="color:#888;">{{ item.ticker }}</small></td>
                         <td>₩{{ "{:,.0f}".format(item.price) }}</td>
-                        <td style="background-color: #e6fffa; font-weight: bold; color: #2c3e50;">
-                            {{ item.qty }}주
-                        </td>
-                        <td style="font-weight:bold; border-right:none;">₩{{ "{:,.0f}".format(item.amt) }}</td>
+                        <td style="font-weight: bold;">{{ item.qty }}주</td>
+                        <td style="font-weight:bold;">₩{{ "{:,.0f}".format(item.amt) }}</td>
+                        <td style="border-right:none;">{{ item.after_pct }}% / {{ item.target }}%</td>
                     </tr>
+                    {% else %}
+                    <tr><td colspan="6" style="padding: 16px; color: #888;">목표 비중과의 차이가 1주 미만이라 거래가 필요하지 않습니다.</td></tr>
                     {% endfor %}
-                    {% if not data['items'] %}
-                    <tr>
-                        <td colspan="4" style="padding: 20px; color: #888;">이 계좌는 추가 매수 추천 내역이 없습니다.</td>
-                    </tr>
-                    {% endif %}
                 </tbody>
                 <tfoot>
                     <tr style="background: #fdfdfe;">
-                        <td colspan="3" style="text-align:right; font-weight:bold; border-left:none;">계좌 내 매수 소계:</td>
-                        <td style="font-weight:bold; color:#d35400; border-right:none;">₩{{ "{:,.0f}".format(data.total_buy) }}</td>
+                        <td colspan="4" style="text-align:right; font-weight:bold; border-left:none;">매도 / 매수 / 거래 후 예수금:</td>
+                        <td colspan="2" style="font-weight:bold; border-right:none;">₩{{ "{:,.0f}".format(data.sell_total) }} / ₩{{ "{:,.0f}".format(data.full_buy) }} / ₩{{ "{:,.0f}".format(data.cash_after) }}</td>
                     </tr>
                 </tfoot>
             </table>
-        </div>
-        {% endfor %}
-    <p style="margin-top: 15px; font-size: 0.82em; color: #888;">
-        ※ '추천 매수 수량'은 소수점을 버림(Floor) 처리하여 보유한 예수금을 초과하지 않도록 계산되었습니다.
-    </p>
-    {% else %}
-    <div style="text-align: center; padding: 40px; color: #888;">
-        비중이 부족한 종목이 없거나, 매수 가능한 예수금이 부족합니다.
+        </details>
     </div>
-    {% endif %}
+    {% endfor %}
+    <p style="margin-top: 15px; font-size: 0.82em; color: #888;">
+        ※ 수량은 1주 단위로 내림하여 예수금을 넘지 않게 계산합니다. 수수료와 호가 변동은 반영하지 않은 참고용 수치입니다.
+    </p>
 </div>
 
 
@@ -498,7 +756,8 @@
             </div>
         </form>
         <p style="margin: 4px 0 0 0; font-size: 0.8em; color: #888;">
-            ※ 감시 주기는 <strong>텔레그램 알림</strong>과 <strong>가격 캐시</strong>에, 신호등 임계값은 현재 상태 탭 종목별 오차 표시에 적용됩니다.
+            ※ 감시 주기는 <strong>텔레그램 알림 점검 간격</strong>에만 적용됩니다(.env로 관리 중이면 .env 값 사용). 시세는 장중 약 100초마다 자동 갱신됩니다.
+            신호등 임계값은 현재 상태 탭의 오차 표시와 '즉시 브리핑'에 적용됩니다.
         </p>
     </div>
 
@@ -554,6 +813,11 @@
                 <p style="margin: 0 0 8px 0; font-size: 0.82em; color: #888;">
                     ※ 체크 해제 후 저장하면 해당 종목은 이 계좌의 목표 비중 계산에서 제외됩니다.
                     목표(%)의 합계가 100%가 되도록 설정해 주세요.
+                </p>
+                {% set wsum = weight_sums.get(acc_name, 0) if weight_sums else 0 %}
+                <p style="margin: 0 0 8px 0; font-size: 0.85em; font-weight: bold; color: {{ '#2e7d32' if wsum == 100 else '#d63031' }};">
+                    {{ '✅' if wsum == 100 else '⚠️' }} 사용 중인 종목의 목표 비중 합계: {{ wsum }}%
+                    {% if wsum != 100 %}<span style="font-weight: normal;">— 100%가 되어야 비중 오차와 리밸런싱 계산이 정확합니다.</span>{% endif %}
                 </p>
                 {% set acc_rows = settings_rows_by_account.get(acc_name, []) %}
                 {% if acc_rows %}
@@ -656,7 +920,9 @@
                     <option value="{{ t }}">{{ v.name }}</option>
                     {% endfor %}
                 </select>
-                <select name="ref_type" style="width: 140px;">
+                <select name="ref_type" id="price_ref_type" style="width: 140px;"
+                        onchange="document.getElementById('price_val').placeholder = (this.value=='FIXED' ? '지정가(원)' : '값(%)')">
+                    <option value="FIXED">지정 금액(원)</option>
                     <option value="ROI">목표 수익률(%) 지점</option>
                     <option value="AVG">평단가 기준(변동% )</option>
                     <option value="SESSION_HIGH">실시간 고점 대비(Trailing)</option>
@@ -666,7 +932,7 @@
                     <option value="LAST">마지막 구매가 대비</option>
                     <option value="LAST_SELL">마지막 판매가 대비</option>
                 </select>
-                <input type="number" step="0.1" name="value" placeholder="값(%)" style="width: 75px;" required>
+                <input type="number" step="0.1" name="value" id="price_val" placeholder="지정가(원)" style="width: 85px;" required>
                 <select name="condition" style="width: 130px;">
                     <option value="UP_PCT">▲ 상향 돌파 시</option>
                     <option value="DOWN_PCT">▼ 하향 돌파 시</option>
@@ -757,6 +1023,8 @@
                                 {% elif alert.type == 'EXCHANGE' and alert.ref_type == 'MA120' %}
                                 <div style="font-size: 0.85em; color: #999;">(현재선: 계산 중...)</div>
                                 {% endif %}
+                            {% elif alert.ref_type == 'FIXED' %}
+                                지정가(₩{{ "{:,.0f}".format(alert.value|float) }}) {% if alert.condition == 'UP_PCT' %}이상 상승 시{% else %}이하 하락 시{% endif %}
                             {% elif alert.ref_type == 'AVG' %}평단가 대비
                             {% elif alert.ref_type == 'LAST' %}마지막구매가 대비
                             {% elif alert.ref_type == 'LAST_SELL' %}마지막판매가 대비
@@ -770,8 +1038,8 @@
                             {% if alert.ref_price %}
                             <div style="font-size: 0.85em; color: #999;">(기준: ₩{{ "{:,.0f}".format(alert.ref_price) }})</div>
                             {% endif %}
-                            
-                            {% if alert.type != 'EXCHANGE' %}
+
+                            {% if alert.type != 'EXCHANGE' and alert.ref_type != 'FIXED' %}
                                 {% if alert.condition == 'UP_PCT' %}이상 상승 시
                                 {% elif alert.condition == 'DOWN_PCT' %}이상 하락 시
                                 {% elif alert.condition == 'REL_OVER' %}상대 괴리율
@@ -790,6 +1058,8 @@
                                 {% else %}
                                     <strong style="color: #f39c12;">₩{{ alert.value }}</strong>
                                 {% endif %}
+                            {% elif alert.ref_type == 'FIXED' %}
+                                <strong style="color: #0366d6;">₩{{ "{:,.0f}".format(alert.value|float) }}</strong>
                             {% else %}
                                 <strong style="color: #0366d6;">{{ alert.value }}{{ '%' if 'PCT' in alert.condition or alert.condition == 'REL_OVER' else '%p' }}</strong>
                                 {% if alert.target_price %}
@@ -842,6 +1112,14 @@ window.addEventListener('load', function () {
     if (btn) btn.click(); else document.getElementById('defaultOpen').click();
 });
 
+// ── 실시간 정보 갱신 버튼: 클릭 즉시 피드백 ──────────────────
+function handleRefreshClick(form) {
+    const btn = document.getElementById('refreshPricesBtn');
+    btn.disabled = true;
+    btn.textContent = '⏳ 갱신 중...';
+    return true;
+}
+
 // ── 거래 유형별 필드 토글 ────────────────────────────────────
 function onTypeChange(acc) {
     const type     = document.getElementById('txtype_' + acc).value;
@@ -852,16 +1130,27 @@ function onTypeChange(acc) {
 
     const isEquity   = (type === 'BUY' || type === 'SELL');
     const isDividend = (type === 'DIVIDEND');
+    const isAdjust   = (type === 'ADJUST');
 
-    ticker.style.display = (isEquity || isDividend) ? 'block' : 'none';
-    if (!isEquity && !isDividend) ticker.value = '';
+    ticker.style.display = (isEquity || isDividend || isAdjust) ? 'block' : 'none';
+    if (!isEquity && !isDividend && !isAdjust) ticker.value = '';
 
-    qty.style.display   = isEquity ? 'block' : 'none';
+    // 수량조정: 단가는 평단가를 유지하도록 서버가 자동 계산하므로 입력하지 않음
+    qty.style.display = (isEquity || isAdjust) ? 'block' : 'none';
+    if (!isEquity && !isAdjust) qty.value = '';
+    qty.placeholder = isAdjust ? '수량 (+추가/-차감)' : '수량';
+
     price.style.display = isEquity ? 'block' : 'none';
-    if (!isEquity) { qty.value = ''; price.value = ''; }
+    if (!isEquity) price.value = '';
 
-    ca.style.display = !isEquity ? 'block' : 'none';
-    if (isEquity) ca.value = '';
+    ca.style.display = (!isEquity && !isAdjust) ? 'block' : 'none';
+    if (isEquity || isAdjust) ca.value = '';
+
+    const fee = document.getElementById('fee_' + acc);
+    if (fee) {
+        fee.style.display = isEquity ? 'block' : 'none';
+        if (!isEquity) fee.value = '';
+    }
 
     // 분배금: 메모에 ticker명 힌트
     if (isDividend && ticker.value) {
@@ -869,18 +1158,72 @@ function onTypeChange(acc) {
     }
 }
 
+// ── 거래 입력 폼 기본 일시 채우기 (현재 시각) ─────────────────
+function nowLocalISO() {
+    const d = new Date();
+    d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+    return d.toISOString().slice(0, 16);
+}
+document.querySelectorAll('input[type="datetime-local"][id^="dt_"]').forEach(el => {
+    if (!el.id.includes('_edit_')) el.value = nowLocalISO();
+});
+
+// ── 거래 수정 폼 ────────────────────────────────────────────
+function startEdit(acc, rowIdx) {
+    const btn = document.getElementById('editbtn_' + acc + '_' + rowIdx);
+    if (!btn) return;
+    document.getElementById('editform_' + acc).action = '/edit_tx/' + encodeURIComponent(acc) + '/' + rowIdx;
+    document.getElementById('txtype_edit_' + acc).value = btn.dataset.type;
+    document.getElementById('ticker_edit_' + acc).value = btn.dataset.ticker;
+    document.getElementById('qty_edit_'    + acc).value = btn.dataset.qty;
+    document.getElementById('price_edit_'  + acc).value = btn.dataset.price;
+    document.getElementById('ca_edit_'     + acc).value = btn.dataset.cash;
+    document.getElementById('note_edit_'   + acc).value = btn.dataset.note;
+    document.getElementById('dt_edit_'     + acc).value = btn.dataset.dt;
+    document.getElementById('expect_edit_' + acc).value = btn.dataset.expect || '';
+    onTypeChange('edit_' + acc);
+    // onTypeChange가 값을 비우므로 그 뒤에 기존 수수료를 채워 수정 시에도 유지되게 함
+    document.getElementById('fee_edit_'    + acc).value = (btn.dataset.fee && btn.dataset.fee !== '0') ? btn.dataset.fee : '';
+
+    const box = document.getElementById('editbox_' + acc);
+    box.style.display = 'block';
+    box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function cancelEdit(acc) {
+    document.getElementById('editbox_' + acc).style.display = 'none';
+}
+
 // ── 히스토리 차트 ────────────────────────────────────────────
 (function () {
     const histData = {{ history | tojson | safe }};
     if (!histData || histData.length < 2) return;
 
-    const sample = histData.slice(-300);  // 최대 300개 포인트
+    if (window.Chart && window.ChartZoom) Chart.register(window.ChartZoom);
+
+    const sample   = histData;  // 전체 기간 사용 (줌/팬으로 구간 조절)
     const labels   = sample.map(d => d.timestamp.slice(0, 16));
     const evals    = sample.map(d => parseInt(d.eval));
     const deposits = sample.map(d => parseInt(d.deposit));
     const showDots = sample.length <= 60;
 
-    new Chart(document.getElementById('historyChart').getContext('2d'), {
+    // 확대해서 보이는 구간이 좁아지면 점을 표시해 개별 스냅샷을 확인하기 쉽게 함
+    function updateDotVisibility({ chart }) {
+        const xScale = chart.scales.x;
+        const visibleCount = Math.round(xScale.max - xScale.min) + 1;
+        const dotsOn = visibleCount <= 60;
+        chart.data.datasets[0].pointRadius = dotsOn ? 3 : 0;
+        chart.update('none');
+    }
+
+    window.resetHistoryChartZoom = function () {
+        if (!window.historyChartInst) return;
+        window.historyChartInst.resetZoom();
+        window.historyChartInst.data.datasets[0].pointRadius = showDots ? 3 : 0;
+        window.historyChartInst.update('none');
+    };
+
+    window.historyChartInst = new Chart(document.getElementById('historyChart').getContext('2d'), {
         type: 'line',
         data: {
             labels,
@@ -923,6 +1266,17 @@ function onTypeChange(acc) {
                                 return `평가액: ₩${val.toLocaleString()} (수익률 ${roi}%)`;
                             return `입금액: ₩${val.toLocaleString()}`;
                         }
+                    }
+                },
+                zoom: {
+                    limits: { x: { min: 'original', max: 'original' } },
+                    pan: { enabled: true, mode: 'x', onPanComplete: updateDotVisibility },
+                    zoom: {
+                        wheel: { enabled: true },
+                        pinch: { enabled: true },
+                        drag:  { enabled: false },
+                        mode: 'x',
+                        onZoomComplete: updateDotVisibility,
                     }
                 }
             },
@@ -1000,6 +1354,7 @@ function copyMarkdown() {
             md += `- 총 입금액: ₩${(stats.deposit || 0).toLocaleString()}\n`;
             md += `- 총 평가액: ₩${(stats.eval || 0).toLocaleString()}\n`;
             md += `- 누적 수익률: ${stats.roi || 0}%\n`;
+            md += `- 손익 구성: 평가손익 ₩${(stats.unrealized || 0).toLocaleString()}, 실현손익 ₩${(stats.realized || 0).toLocaleString()}, 분배금 ₩${(stats.dividend || 0).toLocaleString()}, 수수료·세금 ₩${(stats.fee || 0).toLocaleString()}\n`;
             if (stats.xirr !== null && stats.xirr !== undefined) {
                 md += `- 연환산 수익률 (XIRR): ${stats.xirr}%\n`;
             }
@@ -1044,6 +1399,15 @@ function copyMarkdown() {
         document.body.removeChild(textArea);
     }
 }
+{% with messages = get_flashed_messages(with_categories=true) %}
+{% if messages %}
+// ── 서버 메시지(저장 완료·오류) 표시 ──
+window.addEventListener('load', function () {
+    const msgs = {{ messages | tojson | safe }};
+    showToast(msgs.map(m => m[1]).join('\n'), msgs.some(m => m[0] === 'error'));
+});
+{% endif %}
+{% endwith %}
 </script>
 </body>
 </html>

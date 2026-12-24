@@ -23,3 +23,7 @@ env/
 IRP_settings.tsv
 ISA_settings.tsv
 Pension_settings.tsv
+
+# 원장·설정 자동 백업 및 쓰기 임시 파일
+backups/
+*.tmp
