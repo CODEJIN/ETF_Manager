@@ -12,6 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 from werkzeug.security import check_password_hash, generate_password_hash
 from dotenv import load_dotenv
 
+import kis_api
+
 # .env 파일 로드
 load_dotenv()
 
@@ -1418,6 +1420,52 @@ def merge_positions(position_list):
     return merged
 
 
+def compare_with_broker(account, balance):
+    """원장과 한투 실제 잔고(kis_api.fetch_balance 결과)를 비교합니다. 원장은 고치지 않습니다.
+
+    수량과 예수금만 일치 여부를 판정합니다. 평단가는 계좌 이전이나 계산 방식에 따라
+    달라질 수 있어 참고용으로 보여주기만 합니다."""
+    ledger = {t: p for t, p in compute_positions(account).items() if abs(p['qty']) >= 0.001}
+    broker = {}
+    for h in balance['holdings']:
+        # 같은 종목이 여러 행으로 나뉘어 와도 합산
+        b = broker.setdefault(h['ticker'], {'name': h['name'], 'qty': 0.0, 'cost': 0.0})
+        b['qty']  += h['qty']
+        b['cost'] += h['cost']
+    info = get_all_ticker_info()
+
+    rows = []
+    for ticker in sorted(set(ledger) | set(broker)):
+        l = ledger.get(ticker, {'qty': 0.0, 'cost': 0.0})
+        b = broker.get(ticker, {'name': '', 'qty': 0.0, 'cost': 0.0})
+        diff = b['qty'] - l['qty']
+        rows.append({
+            'ticker':     ticker,
+            'name':       b['name'] or info.get(ticker, {}).get('name', ''),
+            'ledger_qty': l['qty'],
+            'broker_qty': b['qty'],
+            'diff':       diff,
+            'ledger_avg': l['cost'] / l['qty'] if l['qty'] else 0.0,
+            'broker_avg': b['cost'] / b['qty'] if b['qty'] else 0.0,
+            'matched':    abs(diff) < 0.001,
+        })
+    rows.sort(key=lambda r: r['matched'])   # 불일치를 위로
+
+    ledger_cash = get_cash_balance(account)
+    cash_diff   = balance['deposit_d2'] - ledger_cash
+    cash_ok     = abs(cash_diff) < 1
+    return {
+        'rows':         rows,
+        'ledger_cash':  ledger_cash,
+        'broker_cash':  balance['deposit_d2'],
+        'cash_diff':    cash_diff,
+        'cash_matched': cash_ok,
+        'matched':      cash_ok and all(r['matched'] for r in rows),
+        'product':      balance['product'],
+        'fetched_at':   balance['fetched_at'].strftime('%H:%M:%S'),
+    }
+
+
 def _avg_cost_for(account, ticker):
     """계좌 내 특정 티커의 현재 평단가를 반환합니다 (수량조정 거래의 단가 자동 계산용)."""
     p = compute_positions(account).get(str(ticker).strip().upper())
@@ -1859,6 +1907,16 @@ def index():
                            rebalance_status=rebalance_status,
                            accounts=ACCOUNTS,
                            type_ko=TYPE_KO)
+
+
+@app.route('/reconcile')
+def reconcile():
+    """원장과 한투 실제 잔고 비교. 열 때마다 한투 API를 호출합니다 (조회 전용)."""
+    balances, errors = kis_api.fetch_all()
+    return render_template('reconcile.html',
+                           accounts=ACCOUNTS,
+                           results={acc: compare_with_broker(acc, b) for acc, b in balances.items()},
+                           errors=errors)
 
 
 def _parse_tx_fields(form, settings_data):

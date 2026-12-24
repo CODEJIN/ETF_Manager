@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>한투 잔고 비교</title>
+    <style>
+        body { font-family: 'Malgun Gothic', sans-serif; padding: 20px; color: #333; background-color: #f5f6fa; }
+        .header { background-color: #2c3e50; color: white; padding: 15px 20px; border-radius: 5px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+        .header h2 { margin: 0; font-size: 1.5em; }
+        .header a { color: white; text-decoration: none; font-size: 0.85em; border: 1px solid white; padding: 5px 10px; border-radius: 4px; margin-left: 8px; }
+        .box { background: #fff; border: 1px solid #ddd; border-radius: 5px; padding: 16px 20px; margin-bottom: 18px; }
+        .box h3 { margin: 0 0 8px 0; color: #2c3e50; }
+        .box h3 small { font-weight: normal; color: #888; font-size: 0.7em; }
+        .scroll { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+        th, td { border: 1px solid #ddd; padding: 8px 10px; text-align: right; font-size: 0.88em; }
+        th { background-color: #f8f9fa; color: #555; text-align: center; }
+        td.name { text-align: left; }
+        tr.mismatch td { background: #fff3cd; }
+        .ok { color: #155724; } .bad { color: #b02a37; font-weight: bold; }
+        .note { color: #666; font-size: 0.85em; line-height: 1.6; }
+        @media (max-width: 700px) { body { padding: 8px; } .box { padding: 12px; } }
+    </style>
+</head>
+<body>
+<div class="header">
+    <h2>한투 잔고 비교</h2>
+    <div>
+        <a href="{{ url_for('reconcile') }}">다시 조회</a>
+        <a href="{{ url_for('index') }}">돌아가기</a>
+    </div>
+</div>
+
+{% for acc in accounts %}
+<div class="box">
+    {% set r = results.get(acc) %}
+    {% if r %}
+    <h3>{{ acc }}
+        {% if r.matched %}<span class="ok">✅ 일치</span>{% else %}<span class="bad">⚠️ 불일치</span>{% endif %}
+        <small>{{ r.fetched_at }} 조회</small>
+    </h3>
+    <div class="scroll">
+    <table>
+        <tr><th>종목</th><th>원장 수량</th><th>한투 수량</th><th>차이</th><th>원장 평단가</th><th>한투 평단가</th></tr>
+        {% for row in r.rows %}
+        <tr{% if not row.matched %} class="mismatch"{% endif %}>
+            <td class="name">{{ row.name or '-' }} ({{ row.ticker }})</td>
+            <td>{{ '{:,.10g}'.format(row.ledger_qty) }}</td>
+            <td>{{ '{:,.10g}'.format(row.broker_qty) }}</td>
+            <td>{% if row.matched %}-{% else %}<span class="bad">{{ '{:+,.10g}'.format(row.diff) }}</span>{% endif %}</td>
+            <td>{{ '{:,.0f}'.format(row.ledger_avg) if row.ledger_qty else '-' }}</td>
+            <td>{{ '{:,.0f}'.format(row.broker_avg) if row.broker_qty else '-' }}</td>
+        </tr>
+        {% endfor %}
+        <tr{% if not r.cash_matched %} class="mismatch"{% endif %}>
+            <td class="name">예수금 (D+2, 원)</td>
+            <td>{{ '{:,.0f}'.format(r.ledger_cash) }}</td>
+            <td>{{ '{:,.0f}'.format(r.broker_cash) }}</td>
+            <td>{% if r.cash_matched %}-{% else %}<span class="bad">{{ '{:+,.0f}'.format(r.cash_diff) }}</span>{% endif %}</td>
+            <td>-</td><td>-</td>
+        </tr>
+    </table>
+    </div>
+    {% if r.product == '29' %}<p class="note">IRP 조회에는 주식·ETF·ETN만 나옵니다. 펀드는 한투 쪽에 표시되지 않습니다.</p>{% endif %}
+    {% elif errors.get(acc) %}
+    <h3>{{ acc }} <span class="bad">❌ 조회 실패</span></h3>
+    <p class="note">{{ errors[acc] }}</p>
+    {% else %}
+    <h3>{{ acc }} <small>연동 안 됨</small></h3>
+    <p class="note">.env에 한투 계좌번호를 넣고 앱을 다시 시작하면 여기에 표시됩니다.</p>
+    {% endif %}
+</div>
+{% endfor %}
+
+<p class="note">차이 = 한투 − 원장. 이 화면은 비교만 하며 원장을 바꾸지 않습니다. 평단가는 계좌를 옮기는 과정에서 달라질 수 있어 일치 판정에 넣지 않습니다.</p>
+</body>
+</html>

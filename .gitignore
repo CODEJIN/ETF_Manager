@@ -1,4 +1,5 @@
 .env
+.kis_token.json*
 alert_settings.tsv
 IRP_ledger.tsv
 ISA_ledger.tsv
